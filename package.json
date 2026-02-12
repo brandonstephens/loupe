@@ -1,0 +1,14 @@
+{
+  "name": "loupe",
+  "version": "1.0.0",
+  "description": "Analyze focal length and aperture stats from your photo library",
+  "bin": {
+    "loupe": "./bin/loupe.js"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": ["photography", "exif", "focal-length", "aperture", "stats"],
+  "author": "",
+  "license": "MIT"
+}
