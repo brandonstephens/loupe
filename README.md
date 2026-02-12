@@ -2,6 +2,8 @@
 
 Analyze focal length and aperture stats from your photo library. Look back at what you actually shoot.
 
+![loupe](loupe.png)
+
 ## 💾 Setup
 
 **Prerequisites:** Node.js 20+ (`nvm use` will pick up the `.nvmrc`) and [exiftool](https://exiftool.org/).
@@ -51,13 +53,13 @@ loupe --json | jq '.focal_lengths' # parse with jq
 
 When run in a terminal without `--json` or `--csv`, loupe opens an interactive viewer with bar charts.
 
-| Key              | Action                                                  |
-| ---------------- | ------------------------------------------------------- |
-| `tab` / `l` / `h` | Switch between tabs (Overview, Focal Lengths, etc.)   |
-| `1`-`5`          | Jump to tab by number                                   |
-| `j` / `k`        | Scroll up/down                                          |
-| `s`              | Cycle sort: Most used → Value ↑ → Value ↓ → Least used |
-| `q`              | Quit                                                    |
+| Key               | Action                                                 |
+| ----------------- | ------------------------------------------------------ |
+| `tab` / `l` / `h` | Switch between tabs (Overview, Focal Lengths, etc.)    |
+| `1`-`5`           | Jump to tab by number                                  |
+| `j` / `k`         | Scroll up/down                                         |
+| `s`               | Cycle sort: Most used → Value ↑ → Value ↓ → Least used |
+| `q`               | Quit                                                   |
 
 The Overview tab shows the top 5 and bottom 5 entries for each category.
 
