@@ -1,0 +1,4 @@
+node_modules/
+.loupe-cache.json
+.nova/
+.claude/

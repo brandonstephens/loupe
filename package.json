@@ -9,6 +9,9 @@
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": ["photography", "exif", "focal-length", "aperture", "stats"],
-  "author": "",
+  "contributors": [
+    "Brandon Stephens",
+    "Claude (Anthropic)"
+  ],
   "license": "MIT"
 }
