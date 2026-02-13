@@ -3,6 +3,9 @@
 const { execSync, execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const os = require('os');
+const { isPhotosLibrary, extractFromPhotosLibrary } = require('../lib/photos-db');
 
 // Progress bar helpers
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -52,7 +55,8 @@ Usage:
   loupe [path] [options]
 
 Arguments:
-  path              Directory to scan (defaults to current directory)
+  path              Directory to scan, or .photoslibrary path
+                    (defaults to current directory)
 
 Options:
   --json            Output as JSON
@@ -61,9 +65,14 @@ Options:
   --no-cache        Skip cache, re-extract all EXIF data
   --help, -h        Show this help
 
+Supported file types:
+  JPEG (.jpg, .jpeg), HEIC (.heic, .heif), RAW (.cr2, .cr3, .nef,
+  .arw, .raf, .dng, .orf, .rw2)
+
 Examples:
   loupe
   loupe ./photos
+  loupe ~/Pictures/Photos\\ Library.photoslibrary
   loupe --json | jq '.focal_lengths'
   loupe --csv > stats.csv
   loupe --output stats.csv
@@ -83,146 +92,273 @@ if (!fs.existsSync(targetPath)) {
   process.exit(1);
 }
 
-// Check if exiftool is installed
-try {
-  execSync('which exiftool', { stdio: 'pipe' });
-} catch (e) {
-  console.error('Error: exiftool is not installed. Run: brew install exiftool');
-  process.exit(1);
+// --- Cache helpers ---
+const CACHE_DIR = path.join(os.homedir(), '.cache', 'loupe');
+const PHOTOS_CACHE_TTL = 24 * 60 * 60 * 1000; // 24 hours
+
+function ensureCacheDir() {
+  fs.mkdirSync(CACHE_DIR, { recursive: true });
 }
 
-// Find all JPEGs
-const stopSpinner = startSpinner('Scanning for images...');
-
-let files;
-try {
-  const result = execSync(
-    `find "${targetPath}" -type f \\( -iname "*.jpg" -o -iname "*.jpeg" \\)`,
-    { encoding: 'utf-8', maxBuffer: 50 * 1024 * 1024 }
-  );
-  files = result.trim().split('\n').filter(f => f.length > 0);
-} catch (e) {
-  stopSpinner();
-  console.error('Error scanning for files:', e.message);
-  process.exit(1);
-}
-stopSpinner();
-
-if (files.length === 0) {
-  console.error('No JPEG files found.');
-  process.exit(1);
+function cachePathFor(targetPath) {
+  const hash = crypto.createHash('sha256').update(targetPath).digest('hex').slice(0, 16);
+  return path.join(CACHE_DIR, hash + '.json');
 }
 
-process.stderr.write(`Found ${files.length} images.\n`);
+// --- Relative time formatting ---
+function formatRelativeTime(timestamp) {
+  const now = Date.now();
+  const diffMs = now - timestamp;
+  const seconds = Math.floor(diffMs / 1000);
+  const minutes = Math.floor(seconds / 60);
+  const hours = Math.floor(minutes / 60);
+  const days = Math.floor(hours / 24);
 
-// Cache-aware EXIF extraction
-const CACHE_FILE = path.join(targetPath, '.loupe-cache.json');
-const BATCH_SIZE = 200;
-
-// Load existing cache
-let cache = { version: 1, files: {} };
-if (useCache) {
-  try {
-    cache = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf-8'));
-    if (cache.version !== 1) cache = { version: 1, files: {} };
-  } catch (e) {
-    cache = { version: 1, files: {} };
-  }
+  if (seconds < 60) return 'scanned just now';
+  if (minutes < 60) return `scanned ${minutes}m ago`;
+  if (hours < 24) return `scanned ${hours}h ago`;
+  if (days === 1) return 'scanned yesterday';
+  return `scanned ${days}d ago`;
 }
 
-// Partition files into cache hits vs misses
-const fileSet = new Set(files);
-const cacheHits = [];
-const cacheMisses = [];
+function formatTimestamp(timestamp) {
+  const d = new Date(timestamp);
+  const pad = (n) => String(n).padStart(2, '0');
+  const hours = d.getHours();
+  const ampm = hours >= 12 ? 'PM' : 'AM';
+  const h12 = hours % 12 || 12;
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${h12}:${pad(d.getMinutes())} ${ampm}`;
+}
 
-for (const file of files) {
-  if (useCache && cache.files[file]) {
-    const stat = fs.statSync(file);
-    if (stat.mtimeMs === cache.files[file].mtime) {
-      cacheHits.push(cache.files[file].data);
-      continue;
+// --- Detect mode and run ---
+const photosMode = isPhotosLibrary(targetPath);
+let exifData;
+let scannedAt;
+
+if (photosMode) {
+  // --- Photos library mode ---
+  const cacheFile = cachePathFor(targetPath);
+  let cached = null;
+
+  if (useCache) {
+    try {
+      cached = JSON.parse(fs.readFileSync(cacheFile, 'utf-8'));
+      if (cached.version !== 2 || cached.mode !== 'photos') cached = null;
+      // TTL-based invalidation
+      if (cached && (Date.now() - cached.scannedAt) > PHOTOS_CACHE_TTL) {
+        process.stderr.write('Cache expired, re-scanning...\n');
+        cached = null;
+      }
+    } catch (e) {
+      cached = null;
     }
   }
-  cacheMisses.push(file);
-}
 
-if (useCache && cacheHits.length > 0) {
-  process.stderr.write(`Using cache (${cacheHits.length} cached, ${cacheMisses.length} new)\n`);
-}
-
-// Extract EXIF data only for cache misses
-const freshData = [];
-
-if (cacheMisses.length > 0) {
-  for (let i = 0; i < cacheMisses.length; i += BATCH_SIZE) {
-    const batch = cacheMisses.slice(i, i + BATCH_SIZE);
-    const stdinInput = batch.join('\n') + '\n';
-    let output;
+  if (cached) {
+    exifData = cached.data;
+    scannedAt = cached.scannedAt;
+    process.stderr.write(`Using cache (${exifData.length} images, ${formatRelativeTime(scannedAt)})\n`);
+  } else {
+    const stopSpinner = startSpinner('Reading Photos library...');
     try {
-      output = execFileSync('exiftool', ['-json', '-FocalLength', '-FNumber', '-LensModel', '-Model', '-@', '-'], {
-        encoding: 'utf-8',
-        input: stdinInput,
-        maxBuffer: 100 * 1024 * 1024
+      exifData = extractFromPhotosLibrary(targetPath, (msg) => {
+        stopSpinner();
+        process.stderr.write(`${msg}\n`);
       });
     } catch (e) {
-      // exiftool exits non-zero on warnings (empty files, etc.) but still produces JSON on stdout
-      if (e.stdout && e.stdout.trim().startsWith('[')) {
-        output = e.stdout;
-      } else {
-        process.stderr.write('\r\x1b[K');
-        console.error('Error extracting EXIF data:', e.message);
-        process.exit(1);
+      stopSpinner();
+      console.error('Error reading Photos library:', e.message);
+      process.exit(1);
+    }
+    stopSpinner();
+    scannedAt = Date.now();
+
+    if (exifData.length === 0) {
+      console.error('No images with EXIF data found in Photos library.');
+      process.exit(1);
+    }
+
+    process.stderr.write(`Found ${exifData.length} images with EXIF data.\n`);
+
+    // Write cache
+    if (useCache) {
+      try {
+        ensureCacheDir();
+        fs.writeFileSync(cacheFile, JSON.stringify({
+          version: 2,
+          mode: 'photos',
+          target: targetPath,
+          scannedAt,
+          data: exifData,
+        }));
+      } catch (e) {
+        // non-fatal
       }
     }
+  }
+} else {
+  // --- Directory mode ---
+
+  // Check if exiftool is installed
+  try {
+    execSync('which exiftool', { stdio: 'pipe' });
+  } catch (e) {
+    console.error('Error: exiftool is not installed. Run: brew install exiftool');
+    process.exit(1);
+  }
+
+  // Find all supported image files
+  const stopSpinner = startSpinner('Scanning for images...');
+
+  let files;
+  try {
+    const extensions = [
+      '*.jpg', '*.jpeg',
+      '*.heic', '*.heif',
+      '*.cr2', '*.cr3', '*.nef', '*.arw', '*.raf', '*.dng', '*.orf', '*.rw2',
+    ];
+    const nameTests = extensions.map(ext => `-iname "${ext}"`).join(' -o ');
+    const result = execSync(
+      `find "${targetPath}" -type f \\( ${nameTests} \\)`,
+      { encoding: 'utf-8', maxBuffer: 50 * 1024 * 1024 }
+    );
+    files = result.trim().split('\n').filter(f => f.length > 0);
+  } catch (e) {
+    stopSpinner();
+    console.error('Error scanning for files:', e.message);
+    process.exit(1);
+  }
+  stopSpinner();
+
+  if (files.length === 0) {
+    console.error('No supported image files found.');
+    process.exit(1);
+  }
+
+  process.stderr.write(`Found ${files.length} images.\n`);
+
+  // Cache-aware EXIF extraction
+  const CACHE_FILE = cachePathFor(targetPath);
+  const BATCH_SIZE = 200;
+
+  // Load existing cache
+  let cache = { version: 2, mode: 'directory', files: {} };
+  if (useCache) {
     try {
-      const batchData = JSON.parse(output);
-      freshData.push(...batchData);
+      const loaded = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf-8'));
+      if (loaded.version === 2 && loaded.mode === 'directory') {
+        cache = loaded;
+      } else if (loaded.version === 1) {
+        // Migrate v1 cache format
+        cache = { version: 2, mode: 'directory', scannedAt: Date.now(), files: loaded.files || {} };
+      }
     } catch (e) {
-      // skip batch if JSON parse fails
+      // no cache or invalid
     }
-    renderProgress(Math.min(i + BATCH_SIZE, cacheMisses.length), cacheMisses.length);
   }
-  process.stderr.write('\r\x1b[K');
-}
 
-// Update cache with fresh extractions
-for (const item of freshData) {
-  const filePath = item.SourceFile;
-  try {
-    const stat = fs.statSync(filePath);
-    cache.files[filePath] = {
-      mtime: stat.mtimeMs,
-      data: item
-    };
-  } catch (e) {
-    // file may have been deleted between scan and now
+  // Partition files into cache hits vs misses
+  const fileSet = new Set(files);
+  const cacheHits = [];
+  const cacheMisses = [];
+
+  for (const file of files) {
+    if (useCache && cache.files[file]) {
+      const stat = fs.statSync(file);
+      if (stat.mtimeMs === cache.files[file].mtime) {
+        cacheHits.push(cache.files[file].data);
+        continue;
+      }
+    }
+    cacheMisses.push(file);
   }
-}
 
-// Prune deleted files from cache
-for (const cachedPath of Object.keys(cache.files)) {
-  if (!fileSet.has(cachedPath)) {
-    delete cache.files[cachedPath];
+  if (useCache && cacheHits.length > 0) {
+    process.stderr.write(`Using cache (${cacheHits.length} cached, ${cacheMisses.length} new)\n`);
   }
-}
 
-// Write updated cache
-if (useCache) {
-  try {
-    fs.writeFileSync(CACHE_FILE, JSON.stringify(cache));
-  } catch (e) {
-    // non-fatal: cache write failure shouldn't stop the tool
+  // Extract EXIF data only for cache misses
+  const freshData = [];
+
+  if (cacheMisses.length > 0) {
+    for (let i = 0; i < cacheMisses.length; i += BATCH_SIZE) {
+      const batch = cacheMisses.slice(i, i + BATCH_SIZE);
+      const stdinInput = batch.join('\n') + '\n';
+      let output;
+      try {
+        output = execFileSync('exiftool', ['-json', '-FocalLength', '-FNumber', '-LensModel', '-Model', '-@', '-'], {
+          encoding: 'utf-8',
+          input: stdinInput,
+          maxBuffer: 100 * 1024 * 1024
+        });
+      } catch (e) {
+        if (e.stdout && e.stdout.trim().startsWith('[')) {
+          output = e.stdout;
+        } else {
+          process.stderr.write('\r\x1b[K');
+          console.error('Error extracting EXIF data:', e.message);
+          process.exit(1);
+        }
+      }
+      try {
+        const batchData = JSON.parse(output);
+        freshData.push(...batchData);
+      } catch (e) {
+        // skip batch if JSON parse fails
+      }
+      renderProgress(Math.min(i + BATCH_SIZE, cacheMisses.length), cacheMisses.length);
+    }
+    process.stderr.write('\r\x1b[K');
   }
-}
 
-// Combine cache hits + fresh extractions
-const exifData = [...cacheHits, ...freshData];
+  // Update cache with fresh extractions
+  for (const item of freshData) {
+    const filePath = item.SourceFile;
+    try {
+      const stat = fs.statSync(filePath);
+      cache.files[filePath] = {
+        mtime: stat.mtimeMs,
+        data: item
+      };
+    } catch (e) {
+      // file may have been deleted between scan and now
+    }
+  }
+
+  // Prune deleted files from cache
+  for (const cachedPath of Object.keys(cache.files)) {
+    if (!fileSet.has(cachedPath)) {
+      delete cache.files[cachedPath];
+    }
+  }
+
+  // Write updated cache
+  scannedAt = Date.now();
+  cache.scannedAt = scannedAt;
+  if (useCache) {
+    try {
+      ensureCacheDir();
+      fs.writeFileSync(CACHE_FILE, JSON.stringify(cache));
+    } catch (e) {
+      // non-fatal
+    }
+  }
+
+  // If we had cache hits, use the stored scannedAt from the cache (if all from cache)
+  if (cacheMisses.length === 0 && cache.scannedAt) {
+    scannedAt = cache.scannedAt;
+  }
+
+  // Combine cache hits + fresh extractions
+  exifData = [...cacheHits, ...freshData];
+}
 
 process.stderr.write(`Processing ${exifData.length} images...\n`);
 
 // Aggregate stats
 const stats = {
   total: exifData.length,
+  scannedAt,
   focal_lengths: {},
   apertures: {},
   lenses: {},
@@ -231,7 +367,7 @@ const stats = {
 };
 
 for (const img of exifData) {
-  // Parse focal length (comes as "56 mm" or "56.0 mm")
+  // Parse focal length (comes as "56 mm" or "56.0 mm" or numeric)
   let focalLength = img.FocalLength || 'Unknown';
   if (typeof focalLength === 'string') {
     const match = focalLength.match(/([\d.]+)\s*mm/i);
@@ -261,7 +397,7 @@ for (const img of exifData) {
 
   // Store per-image data for CSV
   stats.images.push({
-    file: img.SourceFile,
+    file: img.SourceFile || '(Photos library)',
     focal_length: focalLength,
     aperture: aperture,
     lens: lens,
@@ -307,6 +443,7 @@ stats.cameras = sortByCount(stats.cameras);
 if (outputFormat === 'json') {
   const output = {
     total: stats.total,
+    scanned_at: new Date(scannedAt).toISOString(),
     focal_lengths: stats.focal_lengths,
     apertures: stats.apertures,
     lenses: stats.lenses,
@@ -319,7 +456,7 @@ if (outputFormat === 'json') {
     lines.push(`${img.file}\t${img.focal_length}\t${img.aperture}\t${img.lens}\t${img.camera}`);
   }
   const csvOutput = lines.join('\n');
-  
+
   if (outputFile) {
     fs.writeFileSync(outputFile, csvOutput);
     process.stderr.write(`Wrote ${stats.images.length} rows to ${outputFile}\n`);
@@ -333,7 +470,8 @@ if (outputFormat === 'json') {
   // Tab-separated summary (piped output)
   const pct = (n) => ((n / stats.total) * 100).toFixed(1) + '%';
 
-  console.log(`TOTAL IMAGES: ${stats.total}\n`);
+  console.log(`TOTAL IMAGES: ${stats.total}`);
+  console.log(`SCANNED: ${formatTimestamp(scannedAt)}\n`);
 
   console.log('FOCAL LENGTH\tCOUNT\tPERCENT');
   for (const [fl, count] of Object.entries(stats.focal_lengths)) {

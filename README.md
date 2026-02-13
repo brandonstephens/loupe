@@ -23,9 +23,9 @@ loupe [path] [options]
 
 **Arguments**
 
-| Argument | Description                                       |
-| -------- | ------------------------------------------------- |
-| `path`   | Directory to scan (defaults to current directory) |
+| Argument | Description                                                   |
+| -------- | ------------------------------------------------------------- |
+| `path`   | Directory to scan, or `.photoslibrary` path (defaults to `.`) |
 
 **Options**
 
@@ -47,6 +47,9 @@ loupe --csv > stats.csv            # CSV to file
 loupe --output stats.csv           # same thing
 loupe | grep "56mm"                # filter results
 loupe --json | jq '.focal_lengths' # parse with jq
+
+# Apple Photos library
+loupe ~/Pictures/Photos\ Library.photoslibrary
 ```
 
 **Interactive TUI**
@@ -63,12 +66,37 @@ When run in a terminal without `--json` or `--csv`, loupe opens an interactive v
 
 The Overview tab shows the top 5 and bottom 5 entries for each category.
 
+**Apple Photos library**
+
+Point loupe at your `Photos Library.photoslibrary` to analyze your entire Apple Photos library — including photos stored in iCloud that aren't downloaded locally. Loupe reads metadata directly from the Photos SQLite database (strictly read-only, nothing is modified).
+
+```bash
+loupe ~/Pictures/Photos\ Library.photoslibrary
+```
+
+macOS restricts access to the Photos library. Your terminal app needs **Full Disk Access** or you'll get a permission error:
+
+1. Open **System Settings > Privacy & Security > Full Disk Access**
+2. Toggle on your terminal app (Terminal, iTerm2, WezTerm, etc.)
+3. Restart the terminal
+
+The first run copies the database to a temp directory and queries it, which takes a few seconds. Results are cached for 24 hours. Use `--no-cache` to force a fresh read.
+
+**Supported file types**
+
+When scanning a directory, loupe picks up JPEG, HEIC, and common RAW formats:
+
+`.jpg` `.jpeg` `.heic` `.heif` `.cr2` `.cr3` `.nef` `.arw` `.raf` `.dng` `.orf` `.rw2`
+
+(Photos library mode reads metadata from the database, so file type doesn't matter — all photo assets are included.)
+
 **Piped output**
 
 When piped (non-TTY), loupe outputs tab-separated text:
 
 ```
 TOTAL IMAGES: 1247
+SCANNED: 2026-02-13 10:30 AM
 
 FOCAL LENGTH    COUNT   PERCENT
 56mm            891     71.4%
@@ -78,16 +106,22 @@ FOCAL LENGTH    COUNT   PERCENT
 
 **Caching**
 
-EXIF data is cached in a `.loupe-cache.json` file inside the scanned directory. On subsequent runs, only new or modified files are re-extracted. Use `--no-cache` to force a full re-extraction, or delete the cache file to start fresh.
+EXIF data is cached in `~/.cache/loupe/`. For directory scans, only new or modified files are re-extracted on subsequent runs. For Photos libraries, cached results are reused for 24 hours. Use `--no-cache` to force a full re-extraction.
 
 ## 🗺️ Roadmap
 
 - [ ] Filter by date range (`--from`, `--to`)
 - [ ] Filter by lens (`--lens "56mm"`)
-- [ ] Support RAW files (RAF, CR3, NEF)
 - [ ] Export to HTML report
 
 ## 📋 Changelog
+
+### 1.1.0
+
+- Apple Photos library support — analyze your entire library including iCloud-only photos
+- Extended file type support: HEIC, CR2, CR3, NEF, ARW, RAF, DNG, ORF, RW2
+- Cache moved to `~/.cache/loupe/` (no longer writes into scanned directories)
+- Scan timestamp shown in TUI header and all output formats
 
 ### 1.0.0
 
